@@ -76,6 +76,7 @@ export interface ExperimentCycle {
   enabled: boolean;
   created_by: string;
   created_at: string;
+  rollup_field?: string;
 }
 
 export interface ExperimentConfig {
@@ -422,6 +423,7 @@ export function manageCycle(
     measurement?: string;
     loop_interval?: string;
     enabled?: boolean;
+    rollup_field?: string;
   },
 ): ExperimentCycle[] {
   const config = loadConfig(agentDir);
@@ -447,6 +449,7 @@ export function manageCycle(
         enabled: true,
         created_by: options.agent,
         created_at: nowISO(),
+        rollup_field: options.rollup_field,
       };
       config.cycles.push(cycle);
       saveConfig(agentDir, config);
@@ -470,6 +473,7 @@ export function manageCycle(
       if (options.measurement) config.cycles[idx].measurement = options.measurement;
       if (options.loop_interval) config.cycles[idx].loop_interval = options.loop_interval;
       if (options.agent) config.cycles[idx].agent = options.agent;
+      if (options.rollup_field !== undefined) config.cycles[idx].rollup_field = options.rollup_field;
       saveConfig(agentDir, config);
       return config.cycles;
     }
@@ -594,6 +598,13 @@ export function rollupCycle(
     }
   }
 
+  const isQuantitative = cycle.metric_type === 'quantitative';
+  if (isQuantitative && !cycle.rollup_field) {
+    throw new Error(
+      `Cycle '${cycleName}' has metric_type=quantitative but no rollup_field configured — set cycle.rollup_field to the numeric field name in the JSONL data`,
+    );
+  }
+
   const created: Experiment[] = [];
   const histDir = historyDir(agentDir);
   ensureDir(histDir);
@@ -604,46 +615,97 @@ export function rollupCycle(
     if (existsSync(filePath)) continue;
 
     const dayLines = byDay.get(day)!;
-    let valid = 0;
-    let ok = 0;
-    for (const line of dayLines) {
-      const c = computeCompositeOk(line);
-      if (c === null) continue;
-      valid++;
-      if (c) ok++;
-    }
-    const resultValue = valid > 0 ? (ok / valid) * 100 : 0;
-    const baseline = 95.0;
-    const decision: 'keep' | 'discard' = resultValue >= baseline ? 'keep' : 'discard';
     const dayEndISO = `${day}T23:59:59Z`;
+    const baseDefaults = { baseline: 95.0 };
 
-    const exp: Experiment = {
-      id,
-      agent: agentName,
-      metric: cycle.metric,
-      hypothesis: `${agentName}/${cycleName} rolling 24h UTC — composite uptime >= ${baseline}%`,
-      surface: cycle.surface,
-      direction: cycle.direction,
-      window: '24h',
-      measurement: `${cycle.measurement} over 24h UTC day ${day}`,
-      status: 'completed',
-      baseline_value: baseline,
-      result_value: resultValue,
-      decision,
-      learning: `${agentName}/${cycleName} ${day} UTC: ${resultValue.toFixed(2)}% (${ok}/${valid} polls ok, ${dayLines.length} total)`,
-      experiment_commit: null,
-      tracking_commit: null,
-      created_at: dayEndISO,
-      started_at: dayEndISO,
-      completed_at: dayEndISO,
-      changes_description: null,
-    };
+    let exp: Experiment | null = null;
+
+    if (isQuantitative) {
+      const values: number[] = [];
+      for (const line of dayLines) {
+        const v = readNumericField(line, cycle.rollup_field!);
+        if (v !== null) values.push(v);
+      }
+      if (values.length === 0) continue;
+      const mean = values.reduce((a, b) => a + b, 0) / values.length;
+      const sorted = values.slice().sort((a, b) => a - b);
+      const median =
+        sorted.length % 2 === 0
+          ? (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2
+          : sorted[(sorted.length - 1) / 2];
+      const baseline = baseDefaults.baseline;
+      const decision: 'keep' | 'discard' =
+        cycle.direction === 'lower' ? (mean <= baseline ? 'keep' : 'discard') : mean >= baseline ? 'keep' : 'discard';
+      const meanStr = mean.toFixed(3);
+      const medianStr = median.toFixed(3);
+      exp = {
+        id,
+        agent: agentName,
+        metric: cycle.metric,
+        hypothesis: `${agentName}/${cycleName} rolling 24h UTC — ${cycle.metric} ${cycle.direction === 'lower' ? '<=' : '>='} ${baseline} (calibration)`,
+        surface: cycle.surface,
+        direction: cycle.direction,
+        window: '24h',
+        measurement: `${cycle.measurement} over 24h UTC day ${day}`,
+        status: 'completed',
+        baseline_value: baseline,
+        result_value: mean,
+        decision,
+        learning: `${agentName}/${cycleName} ${day} UTC: mean=${meanStr} median=${medianStr} n=${values.length} field=${cycle.rollup_field}`,
+        experiment_commit: null,
+        tracking_commit: null,
+        created_at: dayEndISO,
+        started_at: dayEndISO,
+        completed_at: dayEndISO,
+        changes_description: null,
+      };
+    } else {
+      let valid = 0;
+      let ok = 0;
+      for (const line of dayLines) {
+        const c = computeCompositeOk(line);
+        if (c === null) continue;
+        valid++;
+        if (c) ok++;
+      }
+      const resultValue = valid > 0 ? (ok / valid) * 100 : 0;
+      const baseline = baseDefaults.baseline;
+      const decision: 'keep' | 'discard' = resultValue >= baseline ? 'keep' : 'discard';
+      exp = {
+        id,
+        agent: agentName,
+        metric: cycle.metric,
+        hypothesis: `${agentName}/${cycleName} rolling 24h UTC — composite uptime >= ${baseline}%`,
+        surface: cycle.surface,
+        direction: cycle.direction,
+        window: '24h',
+        measurement: `${cycle.measurement} over 24h UTC day ${day}`,
+        status: 'completed',
+        baseline_value: baseline,
+        result_value: resultValue,
+        decision,
+        learning: `${agentName}/${cycleName} ${day} UTC: ${resultValue.toFixed(2)}% (${ok}/${valid} polls ok, ${dayLines.length} total)`,
+        experiment_commit: null,
+        tracking_commit: null,
+        created_at: dayEndISO,
+        started_at: dayEndISO,
+        completed_at: dayEndISO,
+        changes_description: null,
+      };
+    }
 
     saveExperiment(agentDir, exp);
     created.push(exp);
   }
 
   return created;
+}
+
+function readNumericField(line: PollLine, fieldName: string): number | null {
+  const obj = line as unknown as Record<string, unknown>;
+  const raw = obj[fieldName];
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  return null;
 }
 
 export function backfillExperiments(

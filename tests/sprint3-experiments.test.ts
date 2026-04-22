@@ -484,4 +484,196 @@ describe('Sprint 3: Experiment Framework', () => {
       expect(created).toHaveLength(1);
     });
   });
+
+  describe('rollupCycle — quantitative branch', () => {
+    const agent = 'btest';
+    const cycleName = 'cycle_time';
+    const dataDir = () => join(testDir, 'experiments', 'data');
+    const jsonlPath = () => join(dataDir(), `${cycleName}.jsonl`);
+
+    beforeEach(() => {
+      mkdirSync(dataDir(), { recursive: true });
+    });
+
+    function writeLines(lines: string[]): void {
+      writeFileSync(jsonlPath(), lines.join('\n') + '\n');
+    }
+
+    function yesterdayISO(hour = 12): string {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - 1);
+      d.setUTCHours(hour, 0, 0, 0);
+      return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    it('computes mean + median of rollup_field', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 10 }),
+        JSON.stringify({ ts: yesterdayISO(2), cycle_minutes: 20 }),
+        JSON.stringify({ ts: yesterdayISO(3), cycle_minutes: 30 }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].result_value).toBeCloseTo(20, 5);
+      expect(created[0].learning).toContain('mean=20.000');
+      expect(created[0].learning).toContain('median=20.000');
+      expect(created[0].learning).toContain('n=3');
+      expect(created[0].learning).toContain('field=cycle_minutes');
+    });
+
+    it('computes median correctly for even count', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 10 }),
+        JSON.stringify({ ts: yesterdayISO(2), cycle_minutes: 20 }),
+        JSON.stringify({ ts: yesterdayISO(3), cycle_minutes: 30 }),
+        JSON.stringify({ ts: yesterdayISO(4), cycle_minutes: 40 }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created[0].learning).toContain('median=25.000');
+    });
+
+    it('direction=lower: decision=keep when mean <= baseline', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 50 }),
+        JSON.stringify({ ts: yesterdayISO(2), cycle_minutes: 60 }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created[0].result_value).toBeCloseTo(55, 5);
+      expect(created[0].decision).toBe('keep'); // 55 <= 95 baseline
+    });
+
+    it('direction=higher: decision=keep when mean >= baseline', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'score',
+        metric_type: 'quantitative',
+        direction: 'higher',
+        rollup_field: 'val',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), val: 100 }),
+        JSON.stringify({ ts: yesterdayISO(2), val: 120 }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created[0].decision).toBe('keep'); // 110 >= 95 baseline
+    });
+
+    it('SKIPS empty day (no valid numeric values)', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), unrelated: 'x' }),
+        JSON.stringify({ ts: yesterdayISO(2), cycle_minutes: 'not-a-number' }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(0);
+    });
+
+    it('skips lines where rollup_field is missing, counts only valid values', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 10 }),
+        JSON.stringify({ ts: yesterdayISO(2), note: 'no field here' }),
+        JSON.stringify({ ts: yesterdayISO(3), cycle_minutes: 30 }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].result_value).toBeCloseTo(20, 5);
+      expect(created[0].learning).toContain('n=2');
+    });
+
+    it('THROWS when quantitative cycle has no rollup_field configured', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+      });
+      writeLines([JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 10 })]);
+      expect(() => rollupCycle(testDir, agent, cycleName)).toThrow(/rollup_field/);
+    });
+
+    it('is idempotent for quantitative cycles', () => {
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'pr_cycle_time',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'cycle_minutes',
+      });
+      writeLines([JSON.stringify({ ts: yesterdayISO(1), cycle_minutes: 10 })]);
+      const first = rollupCycle(testDir, agent, cycleName);
+      const second = rollupCycle(testDir, agent, cycleName);
+      expect(first).toHaveLength(1);
+      expect(second).toHaveLength(0);
+    });
+
+    it('mixed qualitative + quantitative cycles on same agent work independently', () => {
+      manageCycle(testDir, 'create', {
+        name: 'qual_cycle',
+        agent,
+        metric: 'uptime',
+        metric_type: 'qualitative',
+      });
+      manageCycle(testDir, 'create', {
+        name: 'quant_cycle',
+        agent,
+        metric: 'latency',
+        metric_type: 'quantitative',
+        direction: 'lower',
+        rollup_field: 'ms',
+      });
+      const qualPath = join(dataDir(), 'qual_cycle.jsonl');
+      const quantPath = join(dataDir(), 'quant_cycle.jsonl');
+      writeFileSync(qualPath, JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }) + '\n');
+      writeFileSync(quantPath, JSON.stringify({ ts: yesterdayISO(1), ms: 42 }) + '\n');
+
+      const qualCreated = rollupCycle(testDir, agent, 'qual_cycle');
+      const quantCreated = rollupCycle(testDir, agent, 'quant_cycle');
+      expect(qualCreated).toHaveLength(1);
+      expect(qualCreated[0].result_value).toBe(100);
+      expect(quantCreated).toHaveLength(1);
+      expect(quantCreated[0].result_value).toBe(42);
+    });
+  });
 });
