@@ -501,3 +501,156 @@ export function manageCycle(
       throw new Error(`Unknown cycle action: ${action}`);
   }
 }
+
+// --- Cycle rollup (continuous-monitoring cycles -> experiment records) ---
+
+export interface CycleRollupOptions {
+  targetDate?: string;
+  includePartial?: boolean;
+  dataSource?: string;
+}
+
+interface PollLine {
+  ts?: string;
+  composite_ok?: boolean | null;
+  hs?: { ok?: boolean | null };
+  tm?: { ok?: boolean | null };
+}
+
+function dayUTC(iso: string): string {
+  return iso.slice(0, 10);
+}
+
+function todayUTC(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function rollupIdFor(cycleName: string, day: string): string {
+  return `exp_rollup_${cycleName}_${day.replace(/-/g, '')}`;
+}
+
+function defaultDataSource(agentDir: string, cycleName: string): string {
+  return join(agentDir, 'experiments', 'data', `${cycleName}.jsonl`);
+}
+
+function parseJSONLLines(path: string): PollLine[] {
+  if (!existsSync(path)) return [];
+  const raw = readFileSync(path, 'utf-8');
+  const out: PollLine[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed) as PollLine);
+    } catch {
+      console.error(`[rollup] skipped malformed JSONL line: ${trimmed.slice(0, 80)}`);
+    }
+  }
+  return out;
+}
+
+function computeCompositeOk(line: PollLine): boolean | null {
+  if (typeof line.composite_ok === 'boolean') return line.composite_ok;
+  if (line.composite_ok === null) return null;
+  const hs = line.hs?.ok;
+  const tm = line.tm?.ok;
+  if (hs === null || tm === null || hs === undefined || tm === undefined) return null;
+  return hs === true && tm === true;
+}
+
+export function rollupCycle(
+  agentDir: string,
+  agentName: string,
+  cycleName: string,
+  options?: CycleRollupOptions,
+): Experiment[] {
+  const cycles = manageCycle(agentDir, 'list', { agent: agentName });
+  const cycle = cycles.find((c) => c.name === cycleName);
+  if (!cycle) {
+    throw new Error(`Cycle '${cycleName}' not found for agent '${agentName}'`);
+  }
+
+  const dataPath = options?.dataSource || defaultDataSource(agentDir, cycleName);
+  const lines = parseJSONLLines(dataPath);
+  const today = todayUTC();
+  const includePartial = options?.includePartial === true;
+
+  const byDay = new Map<string, PollLine[]>();
+  for (const line of lines) {
+    if (!line.ts) continue;
+    const day = dayUTC(line.ts);
+    const arr = byDay.get(day);
+    if (arr) arr.push(line);
+    else byDay.set(day, [line]);
+  }
+
+  let days: string[];
+  if (options?.targetDate) {
+    days = byDay.has(options.targetDate) ? [options.targetDate] : [];
+  } else {
+    days = Array.from(byDay.keys()).sort();
+    if (!includePartial) {
+      days = days.filter((d) => d < today);
+    }
+  }
+
+  const created: Experiment[] = [];
+  const histDir = historyDir(agentDir);
+  ensureDir(histDir);
+
+  for (const day of days) {
+    const id = rollupIdFor(cycleName, day);
+    const filePath = join(histDir, `${id}.json`);
+    if (existsSync(filePath)) continue;
+
+    const dayLines = byDay.get(day)!;
+    let valid = 0;
+    let ok = 0;
+    for (const line of dayLines) {
+      const c = computeCompositeOk(line);
+      if (c === null) continue;
+      valid++;
+      if (c) ok++;
+    }
+    const resultValue = valid > 0 ? (ok / valid) * 100 : 0;
+    const baseline = 95.0;
+    const decision: 'keep' | 'discard' = resultValue >= baseline ? 'keep' : 'discard';
+    const dayEndISO = `${day}T23:59:59Z`;
+
+    const exp: Experiment = {
+      id,
+      agent: agentName,
+      metric: cycle.metric,
+      hypothesis: `${agentName}/${cycleName} rolling 24h UTC — composite uptime >= ${baseline}%`,
+      surface: cycle.surface,
+      direction: cycle.direction,
+      window: '24h',
+      measurement: `${cycle.measurement} over 24h UTC day ${day}`,
+      status: 'completed',
+      baseline_value: baseline,
+      result_value: resultValue,
+      decision,
+      learning: `${agentName}/${cycleName} ${day} UTC: ${resultValue.toFixed(2)}% (${ok}/${valid} polls ok, ${dayLines.length} total)`,
+      experiment_commit: null,
+      tracking_commit: null,
+      created_at: dayEndISO,
+      started_at: dayEndISO,
+      completed_at: dayEndISO,
+      changes_description: null,
+    };
+
+    saveExperiment(agentDir, exp);
+    created.push(exp);
+  }
+
+  return created;
+}
+
+export function backfillExperiments(
+  agentDir: string,
+  agentName: string,
+  cycleName: string,
+  options?: CycleRollupOptions,
+): Experiment[] {
+  return rollupCycle(agentDir, agentName, cycleName, options);
+}

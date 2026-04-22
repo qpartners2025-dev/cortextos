@@ -9,7 +9,7 @@ import { saveOutput } from '../bus/save-output.js';
 import { logEvent } from '../bus/event.js';
 import { updateHeartbeat, readAllHeartbeats } from '../bus/heartbeat.js';
 import { selfRestart, hardRestart, autoCommit, checkGoalStaleness, postActivity } from '../bus/system.js';
-import { createExperiment, runExperiment, evaluateExperiment, listExperiments, gatherContext, manageCycle, loadExperimentConfig } from '../bus/experiment.js';
+import { createExperiment, runExperiment, evaluateExperiment, listExperiments, gatherContext, manageCycle, loadExperimentConfig, rollupCycle, backfillExperiments } from '../bus/experiment.js';
 import { browseCatalog, installCommunityItem, prepareSubmission, submitCommunityItem } from '../bus/catalog.js';
 import { collectMetrics, parseUsageOutput, storeUsageData, checkUpstream, collectTelegramCommands, registerTelegramCommands } from '../bus/metrics.js';
 import { createApproval, updateApproval } from '../bus/approval.js';
@@ -832,6 +832,46 @@ busCommand
       enabled: opts.enabled !== undefined ? opts.enabled === 'true' : undefined,
     });
     console.log(JSON.stringify(cycles, null, 2));
+  });
+
+busCommand
+  .command('rollup-cycle')
+  .description('Roll up cycle poll data into experiment records (one per closed UTC day)')
+  .argument('<agent>', 'Agent name')
+  .argument('<cycle>', 'Cycle name')
+  .option('--target-date <YYYY-MM-DD>', 'Roll up a specific UTC day only')
+  .option('--include-partial', 'Also roll up the current (unclosed) UTC day')
+  .option('--from-jsonl <path>', 'Override data source path')
+  .action((agent: string, cycle: string, opts: { targetDate?: string; includePartial?: boolean; fromJsonl?: string }) => {
+    const env = resolveEnv();
+    const agentDir = env.frameworkRoot
+      ? join(env.frameworkRoot, 'orgs', env.org, 'agents', agent)
+      : (env.agentDir || process.cwd());
+    const created = rollupCycle(agentDir, agent, cycle, {
+      targetDate: opts.targetDate,
+      includePartial: opts.includePartial,
+      dataSource: opts.fromJsonl,
+    });
+    console.log(JSON.stringify(created, null, 2));
+  });
+
+busCommand
+  .command('backfill-experiments')
+  .description('Backfill experiment records for a cycle from historical JSONL data')
+  .argument('<agent>', 'Agent name')
+  .argument('<cycle>', 'Cycle name')
+  .option('--from-jsonl <path>', 'Override data source path')
+  .option('--include-partial', 'Also roll up the current (unclosed) UTC day')
+  .action((agent: string, cycle: string, opts: { fromJsonl?: string; includePartial?: boolean }) => {
+    const env = resolveEnv();
+    const agentDir = env.frameworkRoot
+      ? join(env.frameworkRoot, 'orgs', env.org, 'agents', agent)
+      : (env.agentDir || process.cwd());
+    const created = backfillExperiments(agentDir, agent, cycle, {
+      dataSource: opts.fromJsonl,
+      includePartial: opts.includePartial,
+    });
+    console.log(JSON.stringify(created, null, 2));
   });
 
 busCommand

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, readFileSync, mkdirSync, rmSync } from 'fs';
+import { existsSync, readFileSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -9,6 +9,8 @@ import {
   listExperiments,
   gatherContext,
   manageCycle,
+  rollupCycle,
+  backfillExperiments,
 } from '../src/bus/experiment.js';
 
 describe('Sprint 3: Experiment Framework', () => {
@@ -333,6 +335,153 @@ describe('Sprint 3: Experiment Framework', () => {
 
     it('throws when creating without required fields', () => {
       expect(() => manageCycle(testDir, 'create', { name: 'x' })).toThrow('requires');
+    });
+  });
+
+  describe('rollupCycle', () => {
+    const agent = 'qtest';
+    const cycleName = 'uptime_test';
+    const dataDir = () => join(testDir, 'experiments', 'data');
+    const jsonlPath = () => join(dataDir(), `${cycleName}.jsonl`);
+
+    beforeEach(() => {
+      mkdirSync(dataDir(), { recursive: true });
+      manageCycle(testDir, 'create', {
+        name: cycleName,
+        agent,
+        metric: 'composite_uptime',
+        surface: 'http://x,http://y',
+        direction: 'higher',
+        window: '7d',
+        measurement: 'curl-poll-success-ratio',
+      });
+    });
+
+    function writeLines(lines: string[]): void {
+      writeFileSync(jsonlPath(), lines.join('\n') + '\n');
+    }
+
+    function yesterdayISO(hour = 12): string {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - 1);
+      d.setUTCHours(hour, 0, 0, 0);
+      return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    function yesterdayDay(): string {
+      return yesterdayISO().slice(0, 10);
+    }
+
+    function todayISO(hour = 12): string {
+      const d = new Date();
+      d.setUTCHours(hour, 0, 0, 0);
+      return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    it('creates one experiment record per closed UTC day', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+        JSON.stringify({ ts: yesterdayISO(2), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+        JSON.stringify({ ts: yesterdayISO(3), composite_ok: false, hs: { ok: false }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].id).toBe(`exp_rollup_${cycleName}_${yesterdayDay().replace(/-/g, '')}`);
+      expect(created[0].status).toBe('completed');
+      expect(created[0].result_value).toBeCloseTo((2 / 3) * 100, 2);
+      expect(created[0].decision).toBe('discard'); // 66.67 < 95 baseline
+    });
+
+    it('is idempotent — running twice produces no new records', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const first = rollupCycle(testDir, agent, cycleName);
+      const second = rollupCycle(testDir, agent, cycleName);
+      expect(first).toHaveLength(1);
+      expect(second).toHaveLength(0);
+      const all = listExperiments(testDir);
+      expect(all.filter((e) => e.id.startsWith('exp_rollup_'))).toHaveLength(1);
+    });
+
+    it('excludes today by default', () => {
+      writeLines([
+        JSON.stringify({ ts: todayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(0);
+    });
+
+    it('includes today when --include-partial set', () => {
+      writeLines([
+        JSON.stringify({ ts: todayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName, { includePartial: true });
+      expect(created).toHaveLength(1);
+    });
+
+    it('computes composite_ok from nested hs.ok + tm.ok for legacy lines missing top-level', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), hs: { ok: true }, tm: { ok: true } }),
+        JSON.stringify({ ts: yesterdayISO(2), hs: { ok: true }, tm: { ok: false } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].result_value).toBeCloseTo(50, 2);
+    });
+
+    it('skips malformed JSONL lines without failing', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+        'not-valid-json',
+        '{"incomplete": ',
+        JSON.stringify({ ts: yesterdayISO(2), composite_ok: false, hs: { ok: false }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].result_value).toBeCloseTo(50, 2);
+    });
+
+    it('rolls up target-date only when specified', () => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - 2);
+      const twoDaysAgoISO = d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const twoDaysAgoDay = twoDaysAgoISO.slice(0, 10);
+      writeLines([
+        JSON.stringify({ ts: twoDaysAgoISO, composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName, { targetDate: twoDaysAgoDay });
+      expect(created).toHaveLength(1);
+      expect(created[0].id).toContain(twoDaysAgoDay.replace(/-/g, ''));
+    });
+
+    it('throws when cycle not found', () => {
+      expect(() => rollupCycle(testDir, agent, 'ghost_cycle')).toThrow('not found');
+    });
+
+    it('returns empty when data file missing', () => {
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(0);
+    });
+
+    it('counts polls with composite_ok=null toward total but not valid denominator', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: null, hs: { ok: null }, tm: { ok: null } }),
+        JSON.stringify({ ts: yesterdayISO(2), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const created = rollupCycle(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
+      expect(created[0].result_value).toBeCloseTo(100, 2); // 1 of 1 valid
+      expect(created[0].learning).toContain('1/1 polls ok, 2 total');
+    });
+
+    it('backfillExperiments is an alias matching rollupCycle behavior', () => {
+      writeLines([
+        JSON.stringify({ ts: yesterdayISO(1), composite_ok: true, hs: { ok: true }, tm: { ok: true } }),
+      ]);
+      const created = backfillExperiments(testDir, agent, cycleName);
+      expect(created).toHaveLength(1);
     });
   });
 });
