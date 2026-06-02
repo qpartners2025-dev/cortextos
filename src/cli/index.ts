@@ -22,6 +22,7 @@ import { getConfigCommand } from './get-config.js';
 import { goalsCommand } from './goals.js';
 import { setupCommand } from './setup.js';
 import { spawnWorkerCommand, terminateWorkerCommand, listWorkersCommand, injectWorkerCommand } from './workers.js';
+import { pushSkillCommand } from './push-skill.js';
 
 const program = new Command();
 
@@ -41,6 +42,7 @@ program.addCommand(busCommand);
 program.addCommand(listAgentsCommand);
 program.addCommand(notifyAgentCommand);
 program.addCommand(listSkillsCommand);
+program.addCommand(pushSkillCommand);
 program.addCommand(enableAgentCommand);
 program.addCommand(disableAgentCommand);
 program.addCommand(ecosystemCommand);

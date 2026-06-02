@@ -170,6 +170,9 @@ export interface AgentConfig {
     never_ask: string[];
   };
   ecosystem?: EcosystemConfig;
+  /** Client this agent serves. Selects which `clients/<client>.json` skill
+   *  registry is loaded at boot. Defaults to the agent's org, then its name. */
+  client?: string;
 }
 
 export interface CronEntry {

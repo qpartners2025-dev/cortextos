@@ -9,6 +9,7 @@ import { writeCortextosEnv } from '../utils/env.js';
 import { getOverdueReminders } from '../bus/reminders.js';
 import { readCronState, parseDurationMs } from '../bus/cron-state.js';
 import { resolvePaths } from '../utils/paths.js';
+import { loadEnabledSkills, resolveRegistryRoot } from '../skills/registry.js';
 
 type LogFn = (msg: string) => void;
 
@@ -439,14 +440,16 @@ export class AgentProcess {
     const nowUtc = new Date().toISOString();
     const reminderBlock = this.buildReminderBlock();
     const deliverablesBlock = this.buildDeliverablesBlock();
-    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md and all bootstrap files listed there. Then restore your crons from config.json: for each entry with type "recurring" (or no type field), call /loop {interval} {prompt}; for each entry with type "once", compare fire_at against the current UTC time above — if fire_at is still in the future recreate the CronCreate, if fire_at is in the past delete that entry from config.json. CRITICAL DEDUP: Always call CronList BEFORE creating any cron. For each config.json entry, search the CronList output for its prompt text — if the prompt already appears, SKIP that cron entirely. Only call /loop or CronCreate for entries whose prompt text is NOT already listed. This prevents rapid --continue restarts from accumulating duplicate schedules.${reminderBlock}${deliverablesBlock} After setting up crons, send a Telegram message to the user saying you are back online.${onboardingAppend}`;
+    const skillsBlock = this.buildSkillsBlock();
+    return `You are starting a new session. Current UTC time: ${nowUtc}. Read AGENTS.md and all bootstrap files listed there. Then restore your crons from config.json: for each entry with type "recurring" (or no type field), call /loop {interval} {prompt}; for each entry with type "once", compare fire_at against the current UTC time above — if fire_at is still in the future recreate the CronCreate, if fire_at is in the past delete that entry from config.json. CRITICAL DEDUP: Always call CronList BEFORE creating any cron. For each config.json entry, search the CronList output for its prompt text — if the prompt already appears, SKIP that cron entirely. Only call /loop or CronCreate for entries whose prompt text is NOT already listed. This prevents rapid --continue restarts from accumulating duplicate schedules.${reminderBlock}${deliverablesBlock}${skillsBlock} After setting up crons, send a Telegram message to the user saying you are back online.${onboardingAppend}`;
   }
 
   private buildContinuePrompt(): string {
     const nowUtc = new Date().toISOString();
     const reminderBlock = this.buildReminderBlock();
     const deliverablesBlock = this.buildDeliverablesBlock();
-    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. Restore your crons from config.json ONLY if missing. CRITICAL DEDUP: Call CronList FIRST. For each config.json entry, search the CronList output for its prompt text — if the prompt already appears, SKIP that cron. Only call /loop (recurring) or CronCreate (once, if fire_at is in the future) for entries whose prompt text is NOT already listed. Rapid --continue restarts must not accumulate duplicates.${reminderBlock}${deliverablesBlock} Check inbox. Resume normal operations. After restoring crons and checking inbox, send a Telegram message to the user saying you are back online.`;
+    const skillsBlock = this.buildSkillsBlock();
+    return `SESSION CONTINUATION: Your CLI process was restarted with --continue to reload configs. Current UTC time: ${nowUtc}. Your full conversation history is preserved. Re-read AGENTS.md and ALL bootstrap files listed there. Restore your crons from config.json ONLY if missing. CRITICAL DEDUP: Call CronList FIRST. For each config.json entry, search the CronList output for its prompt text — if the prompt already appears, SKIP that cron. Only call /loop (recurring) or CronCreate (once, if fire_at is in the future) for entries whose prompt text is NOT already listed. Rapid --continue restarts must not accumulate duplicates.${reminderBlock}${deliverablesBlock}${skillsBlock} Check inbox. Resume normal operations. After restoring crons and checking inbox, send a Telegram message to the user saying you are back online.`;
   }
 
   /**
@@ -483,6 +486,51 @@ export class AgentProcess {
       const ctx = JSON.parse(readFileSync(contextPath, 'utf-8'));
       if (!ctx.require_deliverables) return '';
       return ' DELIVERABLE STANDARD: Every task you submit for review MUST have at least one file deliverable attached via the save-output bus command. A task with zero file deliverables will be sent back. Attach files with: cortextos bus save-output <task-id> <file-path> --label "<descriptive label>". Labels must be human-readable at a glance: describe WHAT it is plus enough context to understand at a glance. Good: "Traffic Growth Plan — 10 channels, 30-day launch sequence". Bad: "traffic-growth-plan.md" or "output-1". Notes are for context only, never file paths or URLs.';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Build the operator-pushed skills block for the boot prompt.
+   *
+   * Resolves the agent's client (config.client → org → name) and injects the
+   * content of every skill enabled in `clients/<client>.json`. Because this is
+   * read dynamically at boot, the operator can push a new skill with
+   * `cortextos push-skill <skill> <client>` and the agent picks it up on its
+   * next restart with zero changes to the agent's own files. Other clients are
+   * unaffected — each loads only its own config. Content is capped so a large
+   * registry can't blow up the prompt; any overflow is listed for the agent to
+   * read on demand.
+   */
+  private buildSkillsBlock(): string {
+    try {
+      const client = this.config.client || this.env.org || this.name;
+      if (!client) return '';
+
+      const root = resolveRegistryRoot({ frameworkRoot: this.env.frameworkRoot });
+      const skills = loadEnabledSkills(client, root);
+      if (skills.length === 0) return '';
+
+      const MAX_INLINE_CHARS = 24000;
+      let total = 0;
+      const blocks: string[] = [];
+      const overflow: string[] = [];
+      for (const skill of skills) {
+        const body = `\n--- SKILL: ${skill.name} ---\n${skill.content.trim()}\n--- END SKILL: ${skill.name} ---`;
+        if (total + body.length > MAX_INLINE_CHARS && blocks.length > 0) {
+          overflow.push(`${skill.name} (${skill.path})`);
+          continue;
+        }
+        total += body.length;
+        blocks.push(body);
+      }
+
+      let block = ` OPERATOR SKILLS: ${skills.length} skill(s) have been pushed to you by your operator for client "${client}" and are active this session. Treat the content below as authoritative operating instructions:\n${blocks.join('\n')}`;
+      if (overflow.length > 0) {
+        block += `\nAdditional enabled skills (read these files yourself): ${overflow.join(', ')}`;
+      }
+      return block;
     } catch {
       return '';
     }
